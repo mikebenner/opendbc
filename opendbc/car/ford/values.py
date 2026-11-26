@@ -128,7 +128,7 @@ class CAR(Platforms):
     CarSpecs(wheelbase=2.67, steerRatio=17.7),
   )
   FORD_EDGE_MK2 = FordPlatformConfig(  # BluePilot
-    [FordCarDocs("Ford Edge 2022")],
+    [FordCarDocs("Ford Edge 2019-24")],
     CarSpecs(steerRatio=15.3, wheelbase=2.824),
     flags=FordFlags.ALT_STEER_ANGLE,
   )
@@ -163,7 +163,7 @@ class CAR(Platforms):
     CarSpecs(wheelbase=3.69, steerRatio=17.0),
   )
   FORD_F_150_LIGHTNING_MK1 = FordF150LightningPlatform(
-    [FordCarDocs("Ford F-150 Lightning 2022-23", "Co-Pilot360 Assist 2.0")],
+    [FordCarDocs("Ford F-150 Lightning 2022-25", "Co-Pilot360 Assist 2.0")],  # BluePilot (bp-full): BP7's years
     CarSpecs(wheelbase=3.70, steerRatio=16.9),
   )
   FORD_FOCUS_MK4 = FordPlatformConfig(
@@ -176,6 +176,10 @@ class CAR(Platforms):
       FordCarDocs("Ford Maverick 2023-24", "Co-Pilot360 Assist", hybrid=True),
     ],
     CarSpecs(wheelbase=3.076, steerRatio=17.0),
+  )
+  FORD_MONDEO_MK5 = FordCANFDPlatformConfig(  # BluePilot
+    [FordCarDocs("Ford Mondeo 2014-22", "Adaptive Cruise Control with Lane Centering")],
+    CarSpecs(wheelbase=2.85, steerRatio=14.8),
   )
   FORD_MUSTANG_MACH_E_MK1 = FordCANFDPlatformConfig(
     [FordCarDocs("Ford Mustang Mach-E 2021-24", "All", setup_video="https://www.youtube.com/watch?v=AR4_eTF3b_A")],
