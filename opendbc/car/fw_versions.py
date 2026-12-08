@@ -247,7 +247,13 @@ def get_fw_versions_ordered(can_recv: CanRecvCallable, can_send: CanSendCallable
     # fuzzy-match a Ford. Stopping there skipped Ford's own queries, including the steering module's logged strategy,
     # data file and calibration reads. When the match is a Ford, keep going until Ford itself has been asked.
     if len(matches) == 1 and brand != "ford" and MODEL_TO_BRAND.get(next(iter(matches))) == "ford":
-      continue
+      # Truck: ask Ford next and stop, where BluePilot goes on in brand order until Ford's turn. With few modules
+      # answering the presence check, other brands came before Ford, and Toyota's query asks the engine for a
+      # diagnostic session. A Ford start now sends this brand's requests and Ford's, nothing else.
+      if True in brand_matches["ford"]:
+        all_car_fw.extend(get_fw_versions(can_recv, can_send, set_obd_multiplexing, query_brand="ford", timeout=timeout,
+                                          progress=progress))
+      break
     # End BluePilot
     if len(matches) == 1:
       break
