@@ -13,6 +13,7 @@ from collections.abc import Callable
 from opendbc.car import structs
 from opendbc.bluepilot_lateral.hosts.sunnypilot.safety_param import init_ford_safety_param_sp  # BluePilot
 from opendbc.sunnypilot.car.ford.bluepilot.lane_change_ui import apply_lane_change_safety_param  # BluePilot
+from opendbc.sunnypilot.car.ford.bluepilot.radar_canfd import init_canfd_radar  # BluePilot
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
@@ -122,6 +123,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_toyota(CP, CP_SP, params_dict)
   init_ford_safety_param_sp(CP, CP_SP, params_dict)  # BluePilot
   apply_lane_change_safety_param(CP, params_dict)  # BluePilot
+  init_canfd_radar(CP, CP_SP, params_dict)  # BluePilot: the CAN FD radar's tracks in place of 0x3D7, with its setting on
 
 
 def _initialize_custom_longitudinal_tuning(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
