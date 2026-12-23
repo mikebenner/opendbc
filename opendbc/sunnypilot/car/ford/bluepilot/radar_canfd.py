@@ -145,6 +145,14 @@ V_EGO_STATIONARY = 4.0         # m/s, radard's
 CREEP_BOX_D = (0.75, 25.0)     # m, radard's
 CREEP_BOX_Y = 1.0              # m, radard's
 CREEP_AGREE = 5.0              # m, between the track and the camera's object
+# Truck: with the gate as upstream has it, radard still matches the model's lead to a track beside the box (its match
+# checks distance and speed, not the side): at a stop behind a car that 0x3D7 doesn't report, the car's own track is
+# dropped and a track in the next lane, 2.5-3.5 m to the side, gives the lead its distance (drive e9 t 684-692: 4.0 m
+# where the car ahead was at 7.9 m, then 8.5 m where it was at 5.0 m). So at creep speed every track radard could match
+# to a lead inside the box is held to the same rule, whatever its side: radard takes a track within max(25 %, 5 m) of
+# the model's distance, which for a lead up to CREEP_BOX_D[1] ahead reaches CREEP_MATCH_D. Without the camera's object
+# the model's lead then stands alone, as it does on the build without this radar.
+CREEP_MATCH_D = CREEP_BOX_D[1] * 1.25  # m
 
 # the fields a scan needs (the rest of FIELDS stay decodable, for checks against the DBC)
 SCAN_FIELDS = ("CAN_DET_VALID_LEVEL", "CAN_DET_RANGE", "CAN_DET_RANGE_RATE", "CAN_DET_AZIMUTH")
@@ -825,10 +833,10 @@ class CanFdRadar:
 
   def gate(self, ids, d, y, v):
     """The creep gate (see CREEP_GATE): drop the tracks radard's low-speed override could take as a lead on their own,
-    unless the camera's object is there too."""
+    unless the camera's object is there too. Truck: and the tracks radard could match to a lead that near (CREEP_MATCH_D)."""
     if not CREEP_GATE or self.v_ego() >= V_EGO_STATIONARY:  # off, or not at creep speed: every track goes out
       return ids, d, y, v
-    in_box = (d > CREEP_BOX_D[0]) & (d < CREEP_BOX_D[1]) & (np.abs(y) < CREEP_BOX_Y)
+    in_box = d < CREEP_MATCH_D  # Truck: upstream's box is (d > CREEP_BOX_D[0]) & (d < CREEP_BOX_D[1]) & (np.abs(y) < CREEP_BOX_Y)
     cam = self.camera_object()
     if cam is not None:  # the camera has an object: keep the tracks near it
       near_cam = np.hypot(d - cam[0], y - cam[1]) < CREEP_AGREE
