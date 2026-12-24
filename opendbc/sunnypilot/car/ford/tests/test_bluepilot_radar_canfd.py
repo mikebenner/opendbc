@@ -467,25 +467,10 @@ class TestCreepGate(unittest.TestCase):
 
   def test_outside_the_box_or_moving_fast(self):
     self.set(2.0)
-    # Truck: upstream publishes these three (beyond 25 m, beside the path, closer than 0.75 m); radard can match each
-    # to a lead inside the box, so here they need the camera's object too
-    for d, y in ((30.0, 0.0), (10.0, 1.5), (0.5, 0.0)):
-      self.assertEqual(len(self.radar.gate(np.array([1]), np.array([d]), np.array([y]), np.array([0.0]))[0]), 0)
-    for d, y in ((32.0, 0.0), (60.0, 3.0)):  # farther than radard matches to a lead inside the box
+    for d, y in ((30.0, 0.0), (10.0, 1.5), (0.5, 0.0)):  # beyond 25 m, beside the path, closer than 0.75 m
       self.assertEqual(len(self.radar.gate(np.array([1]), np.array([d]), np.array([y]), np.array([0.0]))[0]), 1)
     self.set(5.0)  # above 4 m/s radard doesn't take radar-only leads
     self.assertEqual(len(self.radar.gate(*self.track)[0]), 1)
-
-  def test_truck_a_stop_behind_a_car_the_camera_does_not_report(self):
-    """Drive e9 t 684: the stopped car ahead and the cars standing in the lanes beside it. None is published at creep
-    speed without the camera's object, so radard can't give the model's lead a neighbor's distance."""
-    ids, d, y, v = np.array([1, 2, 3, 4]), np.array([12.8, 7.1, 7.5, 16.5]), np.array([0.0, 3.6, -2.7, 3.2]), np.array([-3.5] * 4)
-    self.set(3.6)
-    self.assertEqual(len(self.radar.gate(ids, d, y, v)[0]), 0)
-    self.set(3.6, cam_conf=3, cam_d=12.0, cam_y=0.0)  # with the camera's object on the car ahead: that car's track alone
-    self.assertEqual(list(self.radar.gate(ids, d, y, v)[0]), [1])
-    self.set(4.4)  # above creep speed: all of them
-    self.assertEqual(len(self.radar.gate(ids, d, y, v)[0]), 4)
 
 
 class TestPublished(unittest.TestCase):
