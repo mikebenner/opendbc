@@ -15,6 +15,7 @@ from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.radar_interface import RadarInterface
 from opendbc.car.ford.values import CAR, RADAR, FordFlags
+from opendbc.car.common.conversions import Conversions as _CV
 from opendbc.sunnypilot.car.ford.bluepilot import radar_canfd as rc
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
@@ -487,6 +488,98 @@ class TestPublished(unittest.TestCase):
     shares = [len(a & b) / max(len(a), 1) for a, b in zip(ids, ids[1:], strict=False)]
     kept = sum(shares) / len(shares)
     self.assertGreater(kept, 0.9)  # track ids carry over from scan to scan
+
+
+class TestTruckCreep(unittest.TestCase):
+  """Truck: at creep speed the camera's 0x3D7 object is the one track, as with the setting off."""
+  def setUp(self):
+    _, self.packets = load()
+    _, _, self.RI = car_start(CAR.FORD_F_150_MK14, True)
+    self.radar = self.RI.canfd
+    self.speed = 20.0
+    self.cam = None  # (distance, side) of the camera's object
+    patches = (unittest.mock.patch.object(self.radar, "v_ego", side_effect=lambda: self.speed),
+               unittest.mock.patch.object(self.radar, "camera_fresh", side_effect=lambda: self.cam is not None))
+    for patch in patches:
+      patch.start()
+      self.addCleanup(patch.stop)
+
+  def run_scans(self, packets):
+    if self.cam is not None:
+      self.radar.camera_raw = PACKER.make_can_msg("Steer_Assist_Data", 2, {"CmbbObjConfdnc_D_Stat": 3, "CmbbObjDistLong_L_Actl": self.cam[0],
+                                                                         "CmbbObjDistLat_L_Actl": self.cam[1]})[1]
+    return [r for r in (self.RI.update([pkt]) for pkt in packets) if r is not None]
+
+  def test_only_the_camera_object_below_creep_speed(self):
+    n = len(self.packets) // 3
+    fast = self.run_scans(self.packets[:n])
+    self.assertGreater(len(fast[-1].points), 5)  # at speed: the radar's tracks
+    radar_ids = {p.trackId for r in fast for p in r.points}
+    self.speed = 3.6  # a stop behind a car the camera doesn't report (drive e9 t 684): no track, the model's lead stands alone
+    slow = self.run_scans(self.packets[n:2 * n])
+    self.assertTrue(slow and all(len(r.points) == 0 for r in slow))
+    self.cam = (5.8, 0.0)  # the camera reports it: that one track, whatever stands in the next lane
+    slow = self.run_scans(self.packets[2 * n:])
+    self.assertTrue(slow and all(len(r.points) == 1 for r in slow))
+    self.assertAlmostEqual(slow[-1].points[0].dRel, 5.8, places=1)
+    self.assertAlmostEqual(slow[-1].points[0].yRel, 0.0, places=1)
+    self.assertGreater(slow[-1].points[0].trackId, max(radar_ids))  # its id is none of the radar's tracks' ids
+
+  def test_ids_stay_apart_after_creep(self):
+    n = len(self.packets) // 3
+    self.run_scans(self.packets[:n])
+    self.speed, self.cam = 2.0, (10.0, 0.0)
+    cam_ids = {p.trackId for r in self.run_scans(self.packets[n:2 * n]) for p in r.points}
+    self.assertGreater(self.radar.tracker.next_id, max(cam_ids))  # the tracker's next new track won't take the camera's id
+    self.assertFalse(cam_ids & set(self.radar.tracker.ids.tolist()))  # nor did a track that began during the creep
+    self.speed = 20.0
+    after = self.run_scans(self.packets[2 * n:])
+    self.assertGreater(len(after[-1].points), 5)  # the tracker kept running: its tracks are there on the way out
+    self.assertFalse(cam_ids & {p.trackId for r in after for p in r.points})
+
+  def test_the_camera_track_and_the_tracker_count_ids_together(self):
+    self.radar.tracker.next_id = 50
+    self.cam = (10.0, 0.0)
+    self.radar.camera_raw = PACKER.make_can_msg("Steer_Assist_Data", 2, {"CmbbObjConfdnc_D_Stat": 3, "CmbbObjDistLong_L_Actl": 10.0})[1]
+    self.assertEqual(self.radar.camera_track()[0].trackId, 50)
+    self.assertEqual(self.radar.tracker.next_id, 51)
+
+  def test_entered_below_4_5_left_above_5_5(self):
+    for speed, creeping in ((6.0, False), (4.6, False), (4.4, True), (5.4, True), (5.6, False), (4.6, False), (0.0, True)):
+      self.speed = speed
+      self.assertEqual(self.radar.creep(), creeping, speed)
+
+  def test_gate_off_never_creeps(self):
+    self.speed = 0.0
+    with unittest.mock.patch.object(rc, "CREEP_GATE", False):
+      self.assertFalse(self.radar.creep())
+
+
+class TestTruckStaleInputs(unittest.TestCase):
+  def test_a_silent_0x077_does_not_win_over_a_fresh_0x091(self):
+    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
+    feed_yaw_comp(radar, -0.1 / _CV.DEG_TO_RAD, ts=0)
+    self.assertAlmostEqual(radar.yaw_rate(), -0.1, places=2)
+    radar.update([(1_000_000_000, [PACKER.make_can_msg("Yaw_Data_FD1", 0, {"VehYaw_W_Actl": 0.1})])])  # 1 s on, only 0x091 comes
+    self.assertAlmostEqual(radar.yaw_rate(), 0.1, places=2)
+    radar.update([(2_000_000_000, [])])  # both silent: no yaw for the side check
+    self.assertIsNone(radar.yaw_rate())
+
+  def test_tracks_from_before_a_silence_do_not_come_back(self):
+    _, packets = load()
+    _, _, RI = car_start(CAR.FORD_F_150_MK14, True)
+    for pkt in packets:
+      RI.update([pkt])
+    radar = RI.canfd
+    self.assertGreater(len(radar.result[0]), 5)
+    next_id = radar.tracker.next_id
+    ts = packets[-1][0]
+    silent = [RI.update([(ts + (i + 1) * 10_000_000, [])]) for i in range(150)]  # 1.5 s with nothing on the radar bus
+    self.assertTrue(any(r is not None and r.errors.canError for r in silent))
+    self.assertIsNone(radar.result)
+    self.assertEqual(len(radar.tracker.ids), 0)
+    self.assertEqual(radar.front.history, [])
+    self.assertEqual(radar.tracker.next_id, next_id)  # ids are still never reused
 
 
 def scan_ranges(packets, platform=CAR.FORD_F_150_MK14):

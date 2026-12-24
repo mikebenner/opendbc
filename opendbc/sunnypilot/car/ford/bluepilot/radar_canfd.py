@@ -145,6 +145,17 @@ V_EGO_STATIONARY = 4.0         # m/s, radard's
 CREEP_BOX_D = (0.75, 25.0)     # m, radard's
 CREEP_BOX_Y = 1.0              # m, radard's
 CREEP_AGREE = 5.0              # m, between the track and the camera's object
+# Truck: at creep speed the camera's 0x3D7 object is the one track, as with the setting off (CanFdRadar.update). radard's
+# match of the model's lead to a track checks distance and speed, not the side: at a stop, when the radar loses the car
+# ahead, a track in the next lane took its place, with or without the camera's object (within CREEP_AGREE of it), and
+# gave the lead its distance and speed (drive e9 t 684-692 replayed: 4.0 m where the car ahead was at 7.9 m; a review's
+# planner test: a stopped lead swapped for a moving neighbor, shouldStop cleared). Entered below CREEP_ENTER, which is
+# above radard's V_EGO_STATIONARY because radard's speed is filtered and this one isn't; left above CREEP_EXIT, so a
+# speed that wavers at the edge doesn't swap the tracks each scan. The tracker keeps running, so its tracks are ready
+# on the way out.
+CREEP_ENTER = V_EGO_STATIONARY + 0.5  # m/s
+CREEP_EXIT = V_EGO_STATIONARY + 1.5   # m/s
+YAW_TIMEOUT_NS = 500_000_000   # ns (0.5 s): Truck: an older yaw sample is not used for the side check
 
 # the fields a scan needs (the rest of FIELDS stay decodable, for checks against the DBC)
 SCAN_FIELDS = ("CAN_DET_VALID_LEVEL", "CAN_DET_RANGE", "CAN_DET_RANGE_RATE", "CAN_DET_AZIMUTH")
@@ -665,6 +676,9 @@ class CanFdRadar:
     self.result = None  # the last scan's (trackId, dRel, yRel, vRel)
     self.seen_scan = False  # a scan has ended since car start
     self.no_scan_updates = 0  # update() calls in a row in which no scan ended
+    self.creeping = False  # Truck: below creep speed (with hysteresis): 0x3D7 is the one track
+    self.yaw_comp_ts: int | None = None  # ns, when the latest 0x077 came
+    self.yaw_ts: int | None = None  # ns, when the latest 0x091 came
 
   # the front end's state, under the names this class had before the split
   @property
@@ -699,8 +713,10 @@ class CanFdRadar:
             self.speed_raw = dat
           elif src == self.main_bus and address == YAW_COMP_ADDR:  # ...the compensated yaw rate, for the side check
             self.yaw_comp_raw = dat
+            self.yaw_comp_ts = ts
           elif src == self.main_bus and address == YAW_ADDR:  # ...the yaw rate before 0x077's first sample
             self.yaw_raw = dat
+            self.yaw_ts = ts
           elif src == self.main_bus and address == GEAR_ADDR:  # ...the shifter's position
             self.gear_raw = dat
           elif src == self.main_bus and address == GEAR_FALLBACK_ADDR:  # ...the PCM's, before 0x05A has come
@@ -725,6 +741,8 @@ class CanFdRadar:
         return None
       ret = structs.RadarData()
       ret.errors.canError = True  # the headers timed out and no scan comes at all: radard reports it
+      self._reset_tracking()  # Truck: a track from before the silence doesn't come back when the scans do
+      self.front.history = []  # ...nor is the next scan's range rate unfolded against a scan from before it
       return ret
 
     ret = structs.RadarData()
@@ -734,6 +752,9 @@ class CanFdRadar:
       ret.errors.radarUnavailableTemporary = True
       return ret
     if self.front.orientation is None or self.result is None:  # the side isn't known (yet): the camera's 0x3D7 object, as with the setting off
+      ret.points = self.camera_track()
+      return ret
+    if self.creep():  # Truck: at creep speed 0x3D7 is the one track, as with the setting off (see CREEP_ENTER)
       ret.points = self.camera_track()
       return ret
     ids, d, y, v = self.gate(*self.result)
@@ -758,13 +779,32 @@ class CanFdRadar:
     """m/s, the ABS's latest speed (0 before the first 0x415)."""
     return self._value(self.speed_sig, self.speed_raw) * CV.KPH_TO_MS if self.speed_raw is not None else 0.0
 
+  def creep(self) -> bool:
+    """Truck: the car is at creep speed (see CREEP_ENTER). On the way in, 0x3D7 starts as a new track."""
+    v = self.v_ego()
+    if not CREEP_GATE:
+      now = False
+    elif self.creeping:
+      now = v <= CREEP_EXIT
+    else:
+      now = v < CREEP_ENTER
+    if now and not self.creeping:
+      self.steer_assist_pts.clear()
+    self.creeping = now
+    return now
+
+  def _yaw_fresh(self, ts: int | None) -> bool:
+    return ts is not None and 0 <= (self.last_ts - ts) <= YAW_TIMEOUT_NS
+
   def yaw_rate(self) -> float | None:
-    """rad/s, left-positive: the ABS's compensated 0x077 (VehYawComp_W_Actl), or 0x091 before its first sample."""
-    if self.yaw_comp_raw is not None:  # 0x077 came: use it unless it is the power-up pattern
+    """rad/s, left-positive: the ABS's compensated 0x077 (VehYawComp_W_Actl), or 0x091 before its first sample.
+    Truck: neither when it stopped coming (YAW_TIMEOUT_NS): a 0x077 that fell silent no longer wins over a fresh 0x091,
+    and with both silent the side check gets no yaw."""
+    if self.yaw_comp_raw is not None and self._yaw_fresh(self.yaw_comp_ts):  # 0x077 comes: use it unless it is the power-up pattern
       deg_s = self._value(self.yaw_comp_sig, self.yaw_comp_raw)
       if deg_s < YAW_COMP_NO_SAMPLE:
         return deg_s * CV.DEG_TO_RAD
-    return self._value(self.yaw_sig, self.yaw_raw) if self.yaw_raw is not None else None
+    return self._value(self.yaw_sig, self.yaw_raw) if self.yaw_raw is not None and self._yaw_fresh(self.yaw_ts) else None
 
   def in_reverse(self) -> bool:
     """The car is in Reverse (0x05A TrnRng_D_RqGsm, or 0x176 TrnRng_D_Rq before 0x05A has come)."""
@@ -794,8 +834,11 @@ class CanFdRadar:
       self.steer_assist_pts.clear()
       return []
     assert self.camera_raw is not None
+    # Truck: 0x3D7 comes back at creep speed after the tracker has handed out ids, so the two count in one id space
+    self.steer_assist.track_id = max(self.steer_assist.track_id, self.tracker.next_id)
     self.steer_assist.update({name: self._value(sig, self.camera_raw) for name, sig in self.cam_all_sigs.items()},
                              self.steer_assist_pts)
+    self.tracker.next_id = max(self.tracker.next_id, self.steer_assist.track_id)
     return list(self.steer_assist_pts.values())
 
   def _side_changed(self, before: float | None) -> None:
