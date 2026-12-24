@@ -14,6 +14,7 @@ from opendbc.sunnypilot.car.ford.bluepilot.icbm import IcbmExt, drop_held_set_bu
 from opendbc.sunnypilot.car.ford.bluepilot.hud_ext import HudExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.lka_ext import LkaExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot import turn_request  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.wheel_alert_ext import WheelAlertExt  # wheel vibration for alerts
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -51,6 +52,7 @@ class CarController(CarControllerBase):
     self.bp_icbm = IcbmExt()  # BluePilot (bp-full)
     self.bp_hud = HudExt(CP)  # BluePilot (bp-full)
     self.bp_lka = LkaExt(CP)  # BluePilot (bp-full): Ford's own lane keeping while openpilot isn't steering
+    self.bp_wheel_alert = WheelAlertExt()  # wheel vibration for alerts
 
     self.apply_curvature_last = 0
     self.anti_overshoot_curvature_last = 0
@@ -95,7 +97,8 @@ class CarController(CarControllerBase):
     # send lka msg at 33Hz
     # BluePilot (bp-full): upstream's where the status isn't read; elsewhere openpilot's own from the frame it starts
     # sending one, ahead of that frame's steering message (lka_ext.py)
-    lka_sends = self.bp_lka.update(CC, CS, self.packer, self.CAN, (self.frame % CarControllerParams.LKA_STEP) == 0)
+    lka_sends = self.bp_lka.update(CC, CS, self.packer, self.CAN, (self.frame % CarControllerParams.LKA_STEP) == 0,
+                                   hold=self.bp_wheel_alert.needs_frame)  # truck: a take-control alert keeps openpilot's frame going
     # BluePilot (bp-full): on TRON, the turn request holds the blinker through openpilot's lane change (turn_request.py)
     lka_turn_request = turn_request.turn_request(self.CP, CC, CC_SP)
     lka_sends = [turn_request.with_turn_request(msg, lka_turn_request) for msg in lka_sends]
@@ -105,6 +108,7 @@ class CarController(CarControllerBase):
     lka_bits = self.bp.lka_bits() if bp_active else None
     if lka_bits is not None:
       lka_sends = [with_angle_mode_bits(msg, *lka_bits) for msg in lka_sends]
+    lka_sends = self.bp_wheel_alert.update(CC, CC_SP, lka_sends)  # wheel vibration for alerts, on the frame just built
     can_sends.extend(lka_sends)
 
     ### lateral control ###
@@ -204,7 +208,8 @@ class CarController(CarControllerBase):
     # BluePilot (bp-full): BP7's cluster display replaces upstream's UI block (sunnypilot/car/ford/bluepilot/hud_ext.py)
     # the camera's IPMA_Data and ACCDATA_3 are not replaced on TRON platforms
     if not self.CP.flags & FordFlags.TRON:
-      can_sends.extend(self.bp_hud.update(CC, CC_SP, CS, main_on, steer_alert, fcw_alert, self.packer, self.CAN, self.frame))
+      can_sends.extend(self.bp_hud.update(CC, CC_SP, CS, main_on, steer_alert, fcw_alert, self.packer, self.CAN, self.frame,
+                                          self.bp_wheel_alert.hands_off_level))
 
     new_actuators = actuators.as_builder()
     new_actuators.curvature = self.apply_curvature_last

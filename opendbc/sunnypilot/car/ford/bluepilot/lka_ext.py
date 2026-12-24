@@ -56,12 +56,13 @@ class LkaExt:
     or ramping out or its status is not known. So the module always has one sender's frame"""
     return lat_active or lc_state is None or lc_state in LC_ENGAGED
 
-  def update(self, CC, CS, packer, CAN: CanBus, on_step: bool) -> list:
+  def update(self, CC, CS, packer, CAN: CanBus, on_step: bool, hold: bool = False) -> list:
     """Every frame; on_step: Lane_Assist_Data1's own 30 ms step. openpilot's frame goes out on the step and in the
-    frame it starts sending one, so the module has it before the first active steering request"""
+    frame it starts sending one, so the module has it before the first active steering request. hold: keep sending it
+    (an openpilot alert is shaking the wheel, wheel_alert_ext.py)"""
     if not self.status_read:
       return [fordcan.create_lka_msg(packer, CAN)] if on_step else []
-    sends = self.sends(CC.latActive, CS.pscm_lc_state)
+    sends = hold or self.sends(CC.latActive, CS.pscm_lc_state)
     starting = sends and not self.sending
     self.sending = sends
     if sends and (on_step or starting):
