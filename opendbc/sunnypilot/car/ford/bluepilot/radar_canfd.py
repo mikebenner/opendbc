@@ -69,6 +69,10 @@ KNOWN_ORIENTATION: dict[str, float] = {
   CAR.FORD_MUSTANG_MACH_E_MK1: -1.0,     # 2021 Mach-E (row 2)
   CAR.FORD_RANGER_MK2: -1.0,             # 2024-25 Ranger (row 16)
   CAR.FORD_ESCAPE_MK4_5: 1.0,            # 2023-24 Escape (2025's row 19): positive is to the right; 1 route agrees
+  # Truck: not from Ford's records. The drive's own check (SideCheck) found +1 on each of 9 logged drives of this 2023
+  # Expedition (slope 2.8-3.7 m), none found -1, and one 15-minute drive never decided. Listed, the radar's tracks are
+  # there from the first second and the check still runs: if it disagrees, 0x3D7 for the rest of the drive
+  CAR.FORD_EXPEDITION_MK4: 1.0,
 }
 
 # SideCheck: standing detections while turning. In the car frame (x ahead, y left, yaw rate w left-positive), a radar

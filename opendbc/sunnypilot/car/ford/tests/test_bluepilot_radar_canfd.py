@@ -243,7 +243,7 @@ class TestSideCheck(unittest.TestCase):
 class TestUnknownSide(unittest.TestCase):
   """A CAN FD platform whose row Ford's records don't give: 0x3D7 until the drive's turns settle the side."""
   def setUp(self):
-    self.CP, self.CP_SP, self.RI = car_start(CAR.FORD_EXPEDITION_MK4, True)
+    self.CP, self.CP_SP, self.RI = car_start(CAR.FORD_MONDEO_MK5, True)
     self.radar = self.RI.canfd
 
   def turn(self, orientation, scans=60):
@@ -555,6 +555,16 @@ class TestTruckCreep(unittest.TestCase):
       self.assertFalse(self.radar.creep())
 
 
+class TestTruckExpeditionSide(unittest.TestCase):
+  def test_listed_so_the_tracks_are_there_from_the_start(self):
+    self.assertEqual(rc.KNOWN_ORIENTATION[CAR.FORD_EXPEDITION_MK4], 1.0)
+    _, packets = load()
+    _, _, RI = car_start(CAR.FORD_EXPEDITION_MK4, True)
+    with unittest.mock.patch.object(RI.canfd, "v_ego", return_value=20.0):
+      published = [r for r in (RI.update([pkt]) for pkt in packets) if r is not None]
+    self.assertGreater(min(len(r.points) for r in published[10:]), 5)  # no wait for the drive's first turn
+
+
 class TestTruckStaleInputs(unittest.TestCase):
   def test_a_silent_0x077_does_not_win_over_a_fresh_0x091(self):
     radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
@@ -734,7 +744,7 @@ class TestReverseAndFrozenGuard(unittest.TestCase):
 class TestYaw077SideCheck(unittest.TestCase):
   """SideCheck prefers bias-free 0x077 (VehYawComp_W_Actl) with exact lateral-offset geometry and 0x091 fallback."""
   def test_prefers_0x077_ignores_filler_and_handles_lateral_offset(self):
-    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_EXPEDITION_MK4))
+    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_MONDEO_MK5))
     feed_yaw_comp(radar, 0xFFE * 0.03663 - 75)  # 0xFFE power-up filler ignored
     self.assertIsNone(radar.yaw_rate())
     feed_yaw(radar, -0.25)  # biased 0x091 used only while 0x077 is filler
@@ -868,7 +878,7 @@ class TestRadarFrontEnd(unittest.TestCase):
     np.testing.assert_allclose(f150.d, escape.d)
 
   def test_no_detections_until_the_side_is_known(self):
-    front = rc.RadarFrontEnd(CAR.FORD_EXPEDITION_MK4)  # no record: learned on the drive
+    front = rc.RadarFrontEnd(CAR.FORD_MONDEO_MK5)  # no record: learned on the drive
     self.assertIsNone(front.orientation)
     self.assertTrue(all(s is None for s in self.run_front(front)))
     self.assertFalse(front.unavailable)
