@@ -166,7 +166,13 @@ class TestClusterChime(unittest.TestCase):
   def test_level_override(self):
     packer = CANPacker(DBC)
     for steer_alert, level, want in ((False, None, 0), (True, None, 1), (True, 2, 2), (False, 2, 2)):
-      msg = fordcan_ext.create_lkas_ui_msg(packer, CAN, steer_alert, hud(), self.stock(), level)
+      msg = fordcan_ext.create_lkas_ui_msg(packer, CAN, steer_alert, hud(), self.stock(), hands_off_level=level)
+      self.assertEqual(decode(msg, "IPMA_Data")["LaHandsOff_D_Dsply"], want)
+
+  def test_not_steering_repeats_the_camera_except_for_the_chime(self):
+    stock = {**self.stock(), "LaHandsOff_D_Dsply": 1}
+    for level, want in ((None, 1), (2, 2)):
+      msg = fordcan_ext.create_lkas_ui_msg(CANPacker(DBC), CAN, False, hud(), stock, lat_active=False, hands_off_level=level)
       self.assertEqual(decode(msg, "IPMA_Data")["LaHandsOff_D_Dsply"], want)
 
   def test_hud_sends_at_once_when_the_level_changes(self):
@@ -185,32 +191,53 @@ class TestClusterChime(unittest.TestCase):
 
 class TestCarController(unittest.TestCase):
   """The real Ford car controller: the request goes out on Lane_Assist_Data1 and nowhere else."""
-  def frames(self, params, **hud_kw):
+  def frames(self, params, lat_active=False, lc_state=0, count=120, **hud_kw):
+    """Lane_Assist_Data1 by control frame, None where openpilot sends none (the panda then passes the camera's)."""
     CP = CarInterface.get_non_essential_params(CAR.FORD_EXPEDITION_MK4)
     CP_SP = CarInterface.get_non_essential_params_sp(CP, CAR.FORD_EXPEDITION_MK4)
     CI = CarInterface(CP, CP_SP)
     CI.update([])
+    CI.CS.pscm_lc_state = lc_state
     CC = structs.CarControl.new_message()
+    CC.latActive = lat_active
     for k, v in hud_kw.items():
       setattr(CC.hudControl, k, v)
     CC_SP = structs.CarControlSP()
     CC_SP.params = [structs.CarControlSP.Param(key=p.key, value=p.value) for p in params]
-    lka = []
-    for _ in range(120):
+    out = []
+    for _ in range(count):
       _, sends = CI.apply(CC.as_reader(), CC_SP, 0)
-      lka += [m for m in sends if m[0] == LKA]
-    return lka
+      lka = [m for m in sends if m[0] == LKA]
+      self.assertLessEqual(len(lka), 1)
+      out.append(lka[0] if lka else None)
+    return out
 
-  def test_take_control_alert_vibrates(self):
-    lka = self.frames(ON, visualAlert=VisualAlert.steerRequired)
+  def test_take_control_alert_vibrates_while_steering(self):
+    sent = self.frames(ON, lat_active=True, visualAlert=VisualAlert.steerRequired)
+    lka = [m for m in sent if m]
     self.assertEqual(len(lka), 40)  # 33 Hz
     self.assertTrue(all(m[2] == CAN.main for m in lka))
     self.assertEqual({m[1][0] >> 5 for m in lka}, {0})
-    self.assertEqual({m[1][0] for m in lka[:33]}, {(wa.LDW_WARNING_LEFT << 2) | wa.INTENSITY_MEDIUM})
-    self.assertEqual({m[1][0] for m in lka[35:]}, {REST})
+    self.assertEqual({m[1][0] for m in sent[:100] if m}, {(wa.LDW_WARNING_LEFT << 2) | wa.INTENSITY_MEDIUM})
+    self.assertEqual({m[1][0] for m in sent[102:] if m}, {REST})
 
-  def test_setting_off_sends_upstreams_frame(self):
-    self.assertEqual({m[1][0] for m in self.frames([], visualAlert=VisualAlert.steerRequired)}, {0})
+  def test_take_control_alert_vibrates_after_openpilot_stopped_steering(self):
+    """The module is out of lane centering, so the camera's frame is through: openpilot's replaces it for the burst only."""
+    sent = self.frames(ON, visualAlert=VisualAlert.steerRequired)
+    burst = [m for m in sent[:100] if m]
+    self.assertGreaterEqual(len(burst), 33)
+    # openpilot sends from the frame after the one the burst starts in
+    self.assertEqual({m[1][0] for m in burst}, {(wa.LDW_WARNING_LEFT << 2) | wa.INTENSITY_MEDIUM})
+    self.assertEqual([m for m in sent[102:] if m], [])
+
+  def test_a_departure_is_left_to_the_camera_when_not_steering(self):
+    self.assertEqual([m for m in self.frames(ON, leftLaneDepart=True) if m], [])
+
+  def test_setting_off_changes_nothing(self):
+    self.assertEqual([m for m in self.frames([], visualAlert=VisualAlert.steerRequired) if m], [])
+    steering = [m for m in self.frames([], lat_active=True, visualAlert=VisualAlert.steerRequired) if m]
+    self.assertEqual(len(steering), 40)
+    self.assertEqual({(m[1][0] >> 2) & 0x7 for m in steering}, {wa.LDW_IDLE})
 
 
 if __name__ == '__main__':

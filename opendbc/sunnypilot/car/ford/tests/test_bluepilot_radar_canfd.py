@@ -15,6 +15,7 @@ from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.radar_interface import RadarInterface
 from opendbc.car.ford.values import CAR, RADAR, FordFlags
+from opendbc.car.common.conversions import Conversions as _CV
 from opendbc.sunnypilot.car.ford.bluepilot import radar_canfd as rc
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
@@ -242,7 +243,7 @@ class TestSideCheck(unittest.TestCase):
 class TestUnknownSide(unittest.TestCase):
   """A CAN FD platform whose row Ford's records don't give: 0x3D7 until the drive's turns settle the side."""
   def setUp(self):
-    self.CP, self.CP_SP, self.RI = car_start(CAR.FORD_F_150_MK14_5, True)
+    self.CP, self.CP_SP, self.RI = car_start(CAR.FORD_MONDEO_MK5, True)
     self.radar = self.RI.canfd
 
   def turn(self, orientation, scans=60):
@@ -434,13 +435,43 @@ class TestTracker(unittest.TestCase):
           self.assertAlmostEqual(med_v[j], float(np.median(v[s])), places=12)
 
 
-class TestSpeedFrame(unittest.TestCase):
-  def test_speed_decoded(self):
-    """The ABS's speed read from its bytes."""
+class TestCreepGate(unittest.TestCase):
+  def test_frames_decoded(self):
+    """The speed and the camera's object read from their bytes."""
     radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
     self.assertEqual(radar.v_ego(), 0.0)
-    feed_speed_and_camera(radar, 12.5)
+    self.assertIsNone(radar.camera_object())
+    feed_speed_and_camera(radar, 12.5, cam_conf=3, cam_d=40.0, cam_y=-1.5)
     self.assertAlmostEqual(radar.v_ego(), 12.5, places=1)
+    cam_obj = radar.camera_object()
+    assert cam_obj is not None
+    d, y = cam_obj
+    self.assertAlmostEqual(d, 40.0, places=1)
+    self.assertAlmostEqual(y, -1.5, places=1)
+    feed_speed_and_camera(radar, 12.5, cam_conf=0, cam_d=40.0)
+    self.assertIsNone(radar.camera_object())
+
+  def setUp(self):
+    self.radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
+    self.track = (np.array([7]), np.array([10.0]), np.array([0.2]), np.array([-1.0]))
+
+  def set(self, v_ego, cam_conf=0, cam_d=0.0, cam_y=0.0):
+    feed_speed_and_camera(self.radar, v_ego, cam_conf, cam_d, cam_y)
+
+  def test_creep_track_needs_the_camera_object(self):
+    self.set(2.0)
+    self.assertEqual(len(self.radar.gate(*self.track)[0]), 0)
+    self.set(2.0, cam_conf=3, cam_d=12.0, cam_y=0.0)
+    self.assertEqual(len(self.radar.gate(*self.track)[0]), 1)
+    self.set(2.0, cam_conf=3, cam_d=30.0, cam_y=0.0)  # the camera's object is elsewhere
+    self.assertEqual(len(self.radar.gate(*self.track)[0]), 0)
+
+  def test_outside_the_box_or_moving_fast(self):
+    self.set(2.0)
+    for d, y in ((30.0, 0.0), (10.0, 1.5), (0.5, 0.0)):  # beyond 25 m, beside the path, closer than 0.75 m
+      self.assertEqual(len(self.radar.gate(np.array([1]), np.array([d]), np.array([y]), np.array([0.0]))[0]), 1)
+    self.set(5.0)  # above 4 m/s radard doesn't take radar-only leads
+    self.assertEqual(len(self.radar.gate(*self.track)[0]), 1)
 
 
 class TestPublished(unittest.TestCase):
@@ -459,8 +490,8 @@ class TestPublished(unittest.TestCase):
     self.assertGreater(kept, 0.9)  # track ids carry over from scan to scan
 
 
-class TestCreepSpeed(unittest.TestCase):
-  """At creep speed the camera's 0x3D7 object is the one track, as with the setting off."""
+class TestTruckCreep(unittest.TestCase):
+  """Truck: at creep speed the camera's 0x3D7 object is the one track, as with the setting off."""
   def setUp(self):
     _, self.packets = load()
     _, _, self.RI = car_start(CAR.FORD_F_150_MK14, True)
@@ -484,7 +515,7 @@ class TestCreepSpeed(unittest.TestCase):
     fast = self.run_scans(self.packets[:n])
     self.assertGreater(len(fast[-1].points), 5)  # at speed: the radar's tracks
     radar_ids = {p.trackId for r in fast for p in r.points}
-    self.speed = 3.6  # a stop behind a car the camera doesn't report: no track, the model's lead stands alone
+    self.speed = 3.6  # a stop behind a car the camera doesn't report (drive e9 t 684): no track, the model's lead stands alone
     slow = self.run_scans(self.packets[n:2 * n])
     self.assertTrue(slow and all(len(r.points) == 0 for r in slow))
     self.cam = (5.8, 0.0)  # the camera reports it: that one track, whatever stands in the next lane
@@ -517,6 +548,48 @@ class TestCreepSpeed(unittest.TestCase):
     for speed, creeping in ((6.0, False), (4.6, False), (4.4, True), (5.4, True), (5.6, False), (4.6, False), (0.0, True)):
       self.speed = speed
       self.assertEqual(self.radar.creep(), creeping, speed)
+
+  def test_gate_off_never_creeps(self):
+    self.speed = 0.0
+    with unittest.mock.patch.object(rc, "CREEP_GATE", False):
+      self.assertFalse(self.radar.creep())
+
+
+class TestTruckExpeditionSide(unittest.TestCase):
+  def test_listed_so_the_tracks_are_there_from_the_start(self):
+    self.assertEqual(rc.KNOWN_ORIENTATION[CAR.FORD_EXPEDITION_MK4], 1.0)
+    _, packets = load()
+    _, _, RI = car_start(CAR.FORD_EXPEDITION_MK4, True)
+    with unittest.mock.patch.object(RI.canfd, "v_ego", return_value=20.0):
+      published = [r for r in (RI.update([pkt]) for pkt in packets) if r is not None]
+    self.assertGreater(min(len(r.points) for r in published[10:]), 5)  # no wait for the drive's first turn
+
+
+class TestTruckStaleInputs(unittest.TestCase):
+  def test_a_silent_0x077_does_not_win_over_a_fresh_0x091(self):
+    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
+    feed_yaw_comp(radar, -0.1 / _CV.DEG_TO_RAD, ts=0)
+    self.assertAlmostEqual(radar.yaw_rate(), -0.1, places=2)
+    radar.update([(1_000_000_000, [PACKER.make_can_msg("Yaw_Data_FD1", 0, {"VehYaw_W_Actl": 0.1})])])  # 1 s on, only 0x091 comes
+    self.assertAlmostEqual(radar.yaw_rate(), 0.1, places=2)
+    radar.update([(2_000_000_000, [])])  # both silent: no yaw for the side check
+    self.assertIsNone(radar.yaw_rate())
+
+  def test_tracks_from_before_a_silence_do_not_come_back(self):
+    _, packets = load()
+    _, _, RI = car_start(CAR.FORD_F_150_MK14, True)
+    for pkt in packets:
+      RI.update([pkt])
+    radar = RI.canfd
+    self.assertGreater(len(radar.result[0]), 5)
+    next_id = radar.tracker.next_id
+    ts = packets[-1][0]
+    silent = [RI.update([(ts + (i + 1) * 10_000_000, [])]) for i in range(150)]  # 1.5 s with nothing on the radar bus
+    self.assertTrue(any(r is not None and r.errors.canError for r in silent))
+    self.assertIsNone(radar.result)
+    self.assertEqual(len(radar.tracker.ids), 0)
+    self.assertEqual(radar.front.history, [])
+    self.assertEqual(radar.tracker.next_id, next_id)  # ids are still never reused
 
 
 def scan_ranges(packets, platform=CAR.FORD_F_150_MK14):
@@ -671,7 +744,7 @@ class TestReverseAndFrozenGuard(unittest.TestCase):
 class TestYaw077SideCheck(unittest.TestCase):
   """SideCheck prefers bias-free 0x077 (VehYawComp_W_Actl) with exact lateral-offset geometry and 0x091 fallback."""
   def test_prefers_0x077_ignores_filler_and_handles_lateral_offset(self):
-    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14_5))
+    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_MONDEO_MK5))
     feed_yaw_comp(radar, 0xFFE * 0.03663 - 75)  # 0xFFE power-up filler ignored
     self.assertIsNone(radar.yaw_rate())
     feed_yaw(radar, -0.25)  # biased 0x091 used only while 0x077 is filler
@@ -701,24 +774,28 @@ class TestYaw077SideCheck(unittest.TestCase):
 
 
 class TestCameraStalenessTimeout(unittest.TestCase):
-  """0.5 s camera_ts staleness timeout on 0x3D7."""
-  def test_0x3d7_times_out(self):
+  """0.5 s camera_ts staleness timeout on 0x3D7 for creep gate and fallback camera track."""
+  def test_0x3d7_times_out_for_creep_gate_and_fallback(self):
     radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
+    track = (np.array([7]), np.array([10.0]), np.array([0.2]), np.array([-1.0]))
     speed = PACKER.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": 2.0 * 3.6})
     cam = PACKER.make_can_msg("Steer_Assist_Data", 2, {"CmbbObjConfdnc_D_Stat": 3, "CmbbObjDistLong_L_Actl": 11.0,
                                                        "CmbbObjDistLat_L_Actl": 0.0, "CmbbObjRelLong_V_Actl": -1.0})
     t0 = 1_000_000_000
     radar.update([(t0, [speed, cam])])
+    self.assertEqual(len(radar.gate(*track)[0]), 1)
     self.assertEqual(len(radar.camera_track()), 1)
 
     radar.update([(t0 + rc.CAMERA_TIMEOUT_NS, [speed])])  # boundary: still fresh
-    self.assertEqual(len(radar.camera_track()), 1)
+    self.assertEqual(len(radar.gate(*track)[0]), 1)
 
     radar.update([(t0 + rc.CAMERA_TIMEOUT_NS + 1, [speed])])  # past 0.5 s: stale
+    self.assertIsNone(radar.camera_object())
+    self.assertEqual(len(radar.gate(*track)[0]), 0)
     self.assertEqual(radar.camera_track(), [])
 
     radar.update([(t0 + rc.CAMERA_TIMEOUT_NS + 50_000_000, [speed, cam])])  # fresh again
-    self.assertEqual(len(radar.camera_track()), 1)
+    self.assertEqual(len(radar.gate(*track)[0]), 1)
 
 
 class TestDroppedScansAndRadarLoss(unittest.TestCase):
@@ -801,7 +878,7 @@ class TestRadarFrontEnd(unittest.TestCase):
     np.testing.assert_allclose(f150.d, escape.d)
 
   def test_no_detections_until_the_side_is_known(self):
-    front = rc.RadarFrontEnd(CAR.FORD_EXPEDITION_MK4)  # no record: learned on the drive
+    front = rc.RadarFrontEnd(CAR.FORD_MONDEO_MK5)  # no record: learned on the drive
     self.assertIsNone(front.orientation)
     self.assertTrue(all(s is None for s in self.run_front(front)))
     self.assertFalse(front.unavailable)
