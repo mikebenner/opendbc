@@ -51,18 +51,22 @@ class LkaExt:
     self.status_read = bool(CP.flags & FordFlags.CANFD) or status_on_0x417(CP.carFw)
     self.sending = False
 
+  @property
+  def holds_frame(self) -> bool:
+    """openpilot's frame is the one the module has: the panda isn't forwarding the camera's (wheel_alert_ext.py)"""
+    return self.sending or not self.status_read
+
   def sends(self, lat_active: bool, lc_state: int | None) -> bool:
     """Whether openpilot sends its own frame: while it steers, and while the module reports lane centering active
     or ramping out or its status is not known. So the module always has one sender's frame"""
     return lat_active or lc_state is None or lc_state in LC_ENGAGED
 
-  def update(self, CC, CS, packer, CAN: CanBus, on_step: bool, hold: bool = False) -> list:
+  def update(self, CC, CS, packer, CAN: CanBus, on_step: bool) -> list:
     """Every frame; on_step: Lane_Assist_Data1's own 30 ms step. openpilot's frame goes out on the step and in the
-    frame it starts sending one, so the module has it before the first active steering request. hold: keep sending it
-    (an openpilot alert is shaking the wheel, wheel_alert_ext.py)"""
+    frame it starts sending one, so the module has it before the first active steering request"""
     if not self.status_read:
       return [fordcan.create_lka_msg(packer, CAN)] if on_step else []
-    sends = hold or self.sends(CC.latActive, CS.pscm_lc_state)
+    sends = self.sends(CC.latActive, CS.pscm_lc_state)
     starting = sends and not self.sending
     self.sending = sends
     if sends and (on_step or starting):

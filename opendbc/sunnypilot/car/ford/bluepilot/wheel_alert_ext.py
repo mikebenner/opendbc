@@ -1,36 +1,41 @@
-"""Ford steering wheel vibration and cluster chime for openpilot's alerts. Not in BluePilot 7.
+"""
+BluePilot (full BluePilot only): the steering wheel shakes for openpilot's alerts, the way Ford's lane-departure warning
+shakes it.
 
-openpilot replaces the camera's Lane_Assist_Data1 (0x3CA) with its own frame and leaves the lane departure
-warning fields at zero, so the wheel never vibrates while openpilot runs. This fills in LdwActvStats_D_Req and
-LdwActvIntns_D_Req (byte 0, bits 4-0) on that frame:
+openpilot sends its own Lane_Assist_Data1 (0x3CA) in place of the camera's, with no lane-departure warning in it. This
+fills in the warning's two fields, LdwActvStats_D_Req and LdwActvIntns_D_Req (byte 0, bits 4-0):
 
-  lane departure   openpilot's own detection (not steering, above 31 mph)            medium, on that side
-  take control     a steerRequired alert, e.g. "Turn Exceeds Steering Limit"          medium
-  critical         a steerRequired alert with a warning sound (a forced disengage)    high, and the cluster's
-                                                                                      hands-on-wheel chime
+  lane departure   openpilot's own detection while it isn't steering        medium, on that side
+  take control     a steerRequired alert                                    medium
+  critical         a steerRequired alert with a warning sound               high
 
 The vibration comes in bursts with a rest in between, so a long alert doesn't buzz without a break.
 
-The lane keeping aid field (LkaActvStats_D2_Req, byte 0 bits 7-5) is never written: it stays zero, which is all
-the panda lets through. BluePilot lateral's own bits in this frame (bytes 4-6) are kept as they are.
+- LkaActvStats_D2_Req (byte 0, bits 7-5), the lane keeping aid's action, is kept as it is: zero, all the panda lets
+  through. So are bytes 1-7, which carry BluePilot lateral's angle-mode bits.
+- Between bursts the frame says "idle, intensity high". On a 2023 Expedition a burst sent from upstream's "idle,
+  intensity none" did nothing: the steering module reported the warning as suppressed (Lane_Assist_Data3_FD1
+  LaActAvail_D_Actl 0 or 2) throughout. With an intensity in the idle frames it reports it as available and shakes.
+- Only on frames openpilot sends anyway. Where the panda passes the camera's frame while openpilot isn't steering
+  (lka_ext.py), nothing shakes here then: openpilot's frame would replace Ford's own lane keeping and lane warning,
+  which the driver needs most while an alert is up. A burst that is running when openpilot stops steering ends there.
 
-Between bursts the frame says "idle, intensity high" instead of upstream's "idle, intensity none". On a 2023
-Expedition a burst sent from upstream's baseline did nothing: the PSCM reported the lane departure warning as
-suppressed (Lane_Assist_Data3_FD1 LaActAvail_D_Actl 0 or 2) the whole time, and intensity none may be why. This
-is a probe: whether the PSCM then reports the warning as available is read from the drive log.
-
-Off unless the host publishes send_wheel_vibration_alerts in CarControlSP.params.
+Not on TRON platforms: whether the module takes the request from openpilot's frame there is not known.
+Settings, from CarControlSP.params: send_wheel_vibration_alerts, and IsLdwEnabled (openpilot's lane departure
+warnings) for the lane departure; each off when it isn't published.
 """
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.can_definitions import CanData
+from opendbc.car.ford.values import FordFlags
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 AudibleAlert = structs.CarControl.HUDControl.AudibleAlert
 
-# setting: off when the host doesn't publish it
+# settings: the defaults when the host doesn't publish it
 WHEEL_ALERT_PARAMS = {
   "send_wheel_vibration_alerts": False,
+  "IsLdwEnabled": False,
 }
 
 LANE_ASSIST_DATA1 = 0x3CA
@@ -39,12 +44,11 @@ LKA_ACTION_MASK = 0xE0  # LkaActvStats_D2_Req, left untouched
 LDW_IDLE, LDW_WARNING_LEFT, LDW_WARNING_RIGHT = 0, 2, 4
 # LdwActvIntns_D_Req
 INTENSITY_NONE, INTENSITY_MEDIUM, INTENSITY_HIGH = 0, 2, 3
-# LaHandsOff_D_Dsply: hands-on-wheel message with its chime
-HANDS_OFF_CHIME = 2
 
 NONE, DEPARTURE, TAKE_CONTROL, CRITICAL = 0, 1, 2, 3
 BURST_S = {DEPARTURE: 1.0, TAKE_CONTROL: 1.0, CRITICAL: 2.0}
 REST_S = {DEPARTURE: 2.0, TAKE_CONTROL: 3.0, CRITICAL: 1.0}
+NEXT_ALERT_REST_S = 0.5  # the rest is for an alert that stays up: once it ends, the next one waits only this
 INTENSITY = {DEPARTURE: INTENSITY_MEDIUM, TAKE_CONTROL: INTENSITY_MEDIUM, CRITICAL: INTENSITY_HIGH}
 BASELINE_INTENSITY = INTENSITY_HIGH  # sent with LDW_IDLE between bursts while the setting is on
 
@@ -69,31 +73,35 @@ def set_ldw_request(msg: CanData, status: int, intensity: int) -> CanData:
 
 
 class WheelAlertExt:
-  def __init__(self):
+  def __init__(self, CP):
+    self.available = not CP.flags & FordFlags.TRON
+    self.reset()
+
+  def reset(self):
     self.level = NONE
     self.status = LDW_IDLE
     self.burst_frames = 0
     self.rest_frames = 0
-    self.hands_off_level: int | None = None  # for the cluster message (hud_ext); None leaves it as it was
 
   @property
   def vibrating(self) -> bool:
     return self.burst_frames > 0
 
-  @property
-  def needs_frame(self) -> bool:
-    """A take-control alert shakes the wheel after openpilot stops steering too, when it no longer sends the frame
-    (lka_ext.py). A lane departure then is left to Ford's own warning, which the camera's frame carries."""
-    return self.vibrating and self.level >= TAKE_CONTROL
-
-  def update(self, CC, CC_SP, can_sends: list[CanData]) -> list[CanData]:
-    """Call every frame, after the Lane_Assist_Data1 frame (if any this frame) is in can_sends."""
-    if not published_bool(CC_SP, "send_wheel_vibration_alerts", WHEEL_ALERT_PARAMS):
-      self.__init__()
+  def update(self, CC, CC_SP, can_sends: list[CanData], holds_frame: bool) -> list[CanData]:
+    """Call every frame, after the Lane_Assist_Data1 frame (if any this frame) is in can_sends. holds_frame: openpilot's
+    frame is the one the module has now (lka_ext.py), also between two of them."""
+    if not self.available or not holds_frame or not published_bool(CC_SP, "send_wheel_vibration_alerts", WHEEL_ALERT_PARAMS):
+      self.reset()
       return can_sends
 
     level, status = wanted(CC.hudControl)
-    self.hands_off_level = HANDS_OFF_CHIME if level == CRITICAL else None
+    if level == DEPARTURE and (CC.latActive or not published_bool(CC_SP, "IsLdwEnabled", WHEEL_ALERT_PARAMS)):
+      level, status = NONE, LDW_IDLE
+    if self.level == DEPARTURE and CC.latActive:  # openpilot took the steering: the departure is over
+      self.reset()
+
+    if level == NONE:
+      self.rest_frames = min(self.rest_frames, round(NEXT_ALERT_REST_S / DT_CTRL))
 
     idle = self.burst_frames == 0 and self.rest_frames == 0
     if level != NONE and (idle or level > self.level):
