@@ -1,4 +1,5 @@
 """BluePilot (bp-full): Ford highway following (sunnypilot/car/ford/bluepilot/longitudinal_ext.py)."""
+import random
 import unittest
 from types import SimpleNamespace as NS
 
@@ -129,28 +130,50 @@ class TestLongitudinalExt(unittest.TestCase):
         for accel, flag in ((on, True), (held, True), (released, False)):
           self.assertEqual(self.run_at(40, accel, CarControllerParams.INACTIVE_GAS, pitch=pitch, **off)[2], flag)
 
-  def test_brake_flag_with_compensation_on_and_uphill_is_unchanged(self):
-    # the flag against the rule written out: on below -0.14, off above -0.06, on request plus slope
-    # (compensation on), or request plus an uphill's slope only, when the brake is off (compensation off)
-    accels = (-0.5, -0.2, -0.15, -0.14, -0.13, -0.1, -0.07, -0.06, -0.05, 0.0, 0.1, 0.3, 0.6)
-    pitches = (-0.6, -0.3, -0.1, -0.02, 0.0, 0.02, 0.1, 0.3)
-    seq = [(a, p) for i, a in enumerate(accels) for p in pitches[i % 3:] + pitches[:i % 3]]
-    seq += seq[::-1][::2]
-    for setting in (b"0", b"1"):
-      ext, flag = LongitudinalExt(), False
-      for accel, pitch in seq:
-        if setting == b"1" and pitch < 0:
-          continue  # the case this setting changes: the two tests above
-        value = accel + pitch
-        flag = False if value > -0.06 else True if value < -0.14 else flag
-        got = ext.update(ACTIVE, cc_sp(disable_downhill_comp_UI=setting), cs(40), accel, CarControllerParams.INACTIVE_GAS, pitch)[2]
-        self.assertEqual(got, flag, (setting, accel, pitch))
+  def test_brake_flag_against_the_rule_before_the_hold(self):
+    # The rule before, written out: on below -0.14, off above -0.06, on request plus slope; with compensation off a
+    # downhill's slope is left out. Over mixed histories: compensation on gives that flag exactly; compensation off
+    # gives it or more, and more only on a downhill.
+    rng, held = random.Random(7), 0
+    for trial in range(200):
+      setting = b"1" if trial % 2 else b"0"
+      ext, before = LongitudinalExt(), False
+      accel = pitch = 0.
+      for i in range(300):
+        if i == 0 or rng.random() < 0.05:
+          pitch = rng.choice((-0.6, -0.3, -0.12, -0.02, 0.0, 0.0, 0.05, 0.3))
+        if i == 0 or rng.random() < 0.3:
+          accel = round(rng.uniform(-0.4, 0.4), 2)
+        active = rng.random() > 0.01
+        value = accel + (0. if setting == b"1" and pitch < 0 else pitch)
+        before = False if value > -0.06 or not active else True if value < -0.14 else before
+        got = self.ext_update(ext, active, setting, accel, pitch)
+        if setting == b"0":
+          self.assertEqual(got, before, (trial, i))
+        else:
+          self.assertTrue(got or not before, (trial, i))
+          if got and not before:
+            held += 1
+            self.assertLess(pitch, 0., (trial, i))
+            self.assertLessEqual(accel + pitch, -0.06, (trial, i))
+    self.assertGreater(held, 1000)
 
-  def test_a_hold_from_a_downhill_goes_on_as_the_road_levels(self):
-    # hysteresis: between the on and release values the flag keeps the state the downhill left it in
+  @staticmethod
+  def ext_update(ext, active, setting, accel, pitch):
+    params = cc_sp(disable_downhill_comp_UI=setting, disable_BP_long_UI=b"1")
+    return ext.update(NS(longActive=active), params, cs(40), accel, CarControllerParams.INACTIVE_GAS, pitch)[2]
+
+  def test_a_hold_ends_where_the_downhill_ends(self):
     off = {"disable_downhill_comp_UI": b"1"}
+    # held past the request's own release value: on level road the request alone decides again, as it always did
     self.run_at(40, -0.2, CarControllerParams.INACTIVE_GAS, pitch=-0.5, frames=3, **off)
     self.assertTrue(self.run_at(40, -0.05, CarControllerParams.INACTIVE_GAS, pitch=-0.5, **off)[2])
+    self.assertFalse(self.run_at(40, -0.10, CarControllerParams.INACTIVE_GAS, pitch=0.0, **off)[2])
+    self.assertFalse(self.run_at(40, -0.10, CarControllerParams.INACTIVE_GAS, pitch=-0.5, **off)[2])  # and it does not return
+    # a brake the request never let go of stays on as the road levels, also as it always did
+    self.ext = LongitudinalExt()
+    self.run_at(40, -0.2, CarControllerParams.INACTIVE_GAS, pitch=-0.5, frames=3, **off)
+    self.assertTrue(self.run_at(40, -0.10, CarControllerParams.INACTIVE_GAS, pitch=-0.5, **off)[2])
     self.assertTrue(self.run_at(40, -0.10, CarControllerParams.INACTIVE_GAS, pitch=0.0, frames=100, **off)[2])
     self.assertFalse(self.run_at(40, -0.05, CarControllerParams.INACTIVE_GAS, pitch=0.0, **off)[2])
 
@@ -168,6 +191,27 @@ class TestLongitudinalExt(unittest.TestCase):
     self.assertLess((18.15 - 0.002 * 136) / MPH, 40.)   # handed back within the run
     self.assertFalse(any(brake or precharge for brake, precharge, _ in sent))
     self.assertEqual(sent[-1][2], 0.03)
+
+  def test_a_hold_does_not_outlive_bp_long_taking_over(self):
+    # A hold that began properly (lead under 40 mph: the planner's flag is sent), the request easing into the band
+    # between the on and release values, then BP longitudinal sending its own flag (off) for two seconds: when it
+    # hands back, the brake must not return without the request asking for it.
+    for band, bp_precharge in ((-0.10, False), (-0.13, True)):
+      with self.subTest(band=band):
+        self.ext, sent = LongitudinalExt(), []
+        for i in range(350):
+          v_lead = 18 - 0.002 * abs(i - 200)
+          lead = {"dRel": 140 - 0.1 * i, "vRel": v_lead - 23., "vLead": v_lead}
+          accel = -0.20 if i < 40 else -0.03 if i < 90 else band
+          out = self.ext.update(ACTIVE, cc_sp(lead, disable_downhill_comp_UI=b"1"), cs(23 / MPH), accel, accel, -0.12)
+          sent.append((v_lead / MPH > 40., out[2], out[3]))
+        own = [i for i, (bp, _, _) in enumerate(sent) if not bp]
+        theirs = [i for i, (bp, _, _) in enumerate(sent) if bp]
+        self.assertGreater(len(theirs), 100)
+        self.assertTrue(all(sent[i][1] for i in own if 2 < i < theirs[0]))        # held on the downhill before
+        self.assertFalse(any(sent[i][1] for i in theirs))                         # BP longitudinal: no brake flag
+        self.assertEqual(any(sent[i][2] for i in theirs), bp_precharge)
+        self.assertFalse(any(sent[i][1] for i in own if i > theirs[-1]))          # and none when it hands back
 
   def test_bp_long_handing_back_keeps_a_brake_that_was_being_sent(self):
     off = {"disable_downhill_comp_UI": b"1"}

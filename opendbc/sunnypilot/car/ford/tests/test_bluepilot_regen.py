@@ -44,6 +44,25 @@ class TestRegenHandsBack(unittest.TestCase):
         self.assertFalse(any(brake or precharge for brake, precharge, _ in sent))
         self.assertAlmostEqual(sent[-1][2], -0.02)   # regen has ended: the planner's request goes out as gas
 
+  def test_a_hold_does_not_outlive_regen_taking_over(self):
+    # Under 3 m/s the planner's flag is sent and holds on the downhill; the request eases into the band between the
+    # on and release values; regen coasting takes over above 3 m/s and sends no brake; back under 3 m/s the brake
+    # must not return without the request asking for it.
+    for deep in (False, True):
+      with self.subTest(deep=deep):
+        ext, sent = make(deep=deep), []
+        off = {"disable_downhill_comp_UI": "1", "disable_BP_long_UI": "1"}
+        for i in range(235):
+          v = 2.9 if i < 15 else 2.9 + 0.0015 * (i - 15) if i < 65 else 2.975 + 0.001 * (i - 65) if i < 135 else 3.045 - 0.001 * (i - 135)
+          accel = -0.20 if i < 15 else 0.03 if i < 65 else -0.10
+          out = step(ext, accel, accel, v=v, pitch=-0.12, **off)
+          sent.append((v > 3.0, out[2]))
+        regen = [i for i, (r, _) in enumerate(sent) if r]
+        self.assertGreater(len(regen), 50)
+        self.assertTrue(all(b for i, (r, b) in enumerate(sent) if not r and i < regen[0]))   # held before regen
+        self.assertFalse(any(sent[i][1] for i in regen))
+        self.assertFalse(any(b for i, (r, b) in enumerate(sent) if i > regen[-1]))            # none when it hands back
+
 
 class TestRegenMath(unittest.TestCase):
   def test_request_calibration_and_inverse(self):
