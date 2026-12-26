@@ -164,12 +164,15 @@ class LongitudinalExt:
     if not regen_active and op_gas < MIN_GAS:
       op_gas = INACTIVE_GAS
     disable_bp_long = published_bool(CC_SP, "disable_BP_long_UI", BPX_LONG_PARAMS)
+    # Downhill compensation off: a downhill does not start the brake, but a brake that is on holds against it.
+    # Released on the request alone, it let go of the hill every few seconds and came back as the car sped up.
+    accel_release = op_accel + accel_due_to_pitch
     if published_bool(CC_SP, "disable_downhill_comp_UI", BPX_LONG_PARAMS) and accel_due_to_pitch < 0:
       accel_due_to_pitch = 0.
 
     accel_pitch_compensated = op_accel + accel_due_to_pitch
     op_brake_actuate = self.op_brake_actuate_last
-    if accel_pitch_compensated > BRAKE_ACTUATE_RELEASE or not CC.longActive:
+    if accel_release > BRAKE_ACTUATE_RELEASE or not CC.longActive:
       op_brake_actuate = False
     elif accel_pitch_compensated < BRAKE_ACTUATE_TARGET:
       op_brake_actuate = True

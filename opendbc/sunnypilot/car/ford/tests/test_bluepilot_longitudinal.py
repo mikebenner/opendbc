@@ -106,6 +106,55 @@ class TestLongitudinalExt(unittest.TestCase):
     _, _, brake, _ = self.run_at(40, -0.1, CarControllerParams.INACTIVE_GAS, pitch=-0.5, disable_downhill_comp_UI=b"1")
     self.assertFalse(brake)
 
+  def test_downhill_compensation_off_holds_a_brake_that_is_on(self):
+    off = {"disable_downhill_comp_UI": b"1"}
+    run = lambda accel, pitch, gas=CarControllerParams.INACTIVE_GAS: self.run_at(40, accel, gas, pitch=pitch, **off)
+    self.assertFalse(run(-0.1, -0.5)[2])         # the slope alone still does not start the brake
+    self.assertTrue(run(-0.2, -0.5)[2])          # a request for braking does
+    self.assertTrue(run(-0.05, -0.5)[2])         # the request eases: on the downhill the brake holds
+    _, gas, brake, precharge = run(0.3, -0.5, gas=0.3)
+    self.assertTrue(brake and precharge)         # also at a request the slope more than covers,
+    self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)  # and with no gas against it
+    self.assertFalse(run(0.45, -0.5, gas=0.45)[2])  # until request and slope together pass the release value
+    self.assertFalse(run(-0.1, -0.5)[2])         # and it does not come back by itself
+    self.assertTrue(run(-0.2, -0.02)[2])         # a slight downgrade: held a little longer than on the level
+    self.assertTrue(run(-0.05, -0.02)[2])
+    self.assertFalse(run(-0.03, -0.02)[2])
+
+  def test_downhill_compensation_off_level_and_uphill_release_on_the_request(self):
+    off = {"disable_downhill_comp_UI": b"1"}
+    for pitch, on, held, released in ((0.0, -0.2, -0.1, -0.05), (0.1, -0.3, -0.2, -0.15)):
+      with self.subTest(pitch=pitch):
+        ext = LongitudinalExt()
+        run = lambda accel, ext=ext, pitch=pitch: ext.update(ACTIVE, cc_sp(**off), cs(40), accel, CarControllerParams.INACTIVE_GAS, pitch)[2]
+        self.assertTrue(run(on))
+        self.assertTrue(run(held))
+        self.assertFalse(run(released))
+
+  def test_brake_flag_with_compensation_on_and_uphill_is_unchanged(self):
+    # the flag against the rule written out: on below -0.14, off above -0.06, on request plus slope
+    # (compensation on), or request plus an uphill's slope only, when the brake is off (compensation off)
+    accels = (-0.5, -0.2, -0.15, -0.14, -0.13, -0.1, -0.07, -0.06, -0.05, 0.0, 0.1, 0.3, 0.6)
+    pitches = (-0.6, -0.3, -0.1, -0.02, 0.0, 0.02, 0.1, 0.3)
+    seq = [(a, p) for i, a in enumerate(accels) for p in pitches[i % 3:] + pitches[:i % 3]]
+    seq += seq[::-1][::2]
+    for setting in (b"0", b"1"):
+      ext, flag = LongitudinalExt(), False
+      for accel, pitch in seq:
+        if setting == b"1" and pitch < 0:
+          continue  # the case this setting changes: the two tests above
+        value = accel + pitch
+        flag = False if value > -0.06 else True if value < -0.14 else flag
+        got = ext.update(ACTIVE, cc_sp(disable_downhill_comp_UI=setting), cs(40), accel, CarControllerParams.INACTIVE_GAS, pitch)[2]
+        self.assertEqual(got, flag, (setting, accel, pitch))
+
+  def test_brake_flag_ends_with_long_control(self):
+    off = {"disable_downhill_comp_UI": b"1"}
+    self.assertTrue(self.run_at(40, -0.2, CarControllerParams.INACTIVE_GAS, pitch=-0.5, **off)[2])
+    out = self.ext.update(NS(longActive=False), cc_sp(**off), cs(40), 0.0, CarControllerParams.INACTIVE_GAS, -0.5)
+    self.assertFalse(out[2])
+    self.assertFalse(self.run_at(40, -0.1, CarControllerParams.INACTIVE_GAS, pitch=-0.5, **off)[2])
+
   def test_no_gas_while_braking(self):
     _, gas, brake, _ = self.run_at(40, -1.0, 0.4)
     self.assertTrue(brake)
