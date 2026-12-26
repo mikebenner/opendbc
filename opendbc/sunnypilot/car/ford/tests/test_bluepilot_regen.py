@@ -22,11 +22,27 @@ def make(flags=FORD_FLAG_BP_HEV_CLUSTER_DATA, deep=False, car='FORD_MUSTANG_MACH
   return LongitudinalExt(CP, CP_SP)
 
 
-def step(ext, accel, gas, regen=True, v=15.0, limit_kw=None, a_ego=0.0, stopping=False):
+def step(ext, accel, gas, regen=True, v=15.0, limit_kw=None, a_ego=0.0, stopping=False, pitch=0.0, **params):
   cc_sp = NS(leadOne=NS(status=False, dRel=0.0, vRel=0.0, vLead=0.0),
-             params=[NS(key="BPLongRegenBlend", value="1" if regen else "0")])
+             params=[NS(key="BPLongRegenBlend", value="1" if regen else "0")] + [NS(key=k, value=v_) for k, v_ in params.items()])
   cs = NS(out=NS(vEgo=v, aEgo=a_ego, gasPressed=False, brakePressed=False), bp=NS(regen_power_limit_kw=limit_kw))
-  return ext.update(NS(longActive=True), cc_sp, cs, accel, gas, 0.0, stopping)
+  return ext.update(NS(longActive=True), cc_sp, cs, accel, gas, pitch, stopping)
+
+
+class TestRegenHandsBack(unittest.TestCase):
+  def test_regen_ending_does_not_start_a_brake_on_a_downhill(self):
+    # Regen coasting sends its own flag. With downhill compensation off, the flag it replaces must not hold against
+    # the slope unseen and come on when regen ends (under 3 m/s).
+    for deep in (False, True):
+      with self.subTest(deep=deep):
+        ext, sent = make(deep=deep), []
+        off = {"disable_downhill_comp_UI": "1", "disable_BP_long_UI": "1"}
+        for i in range(151):
+          v, accel = (3.24 - 0.004 * i, -0.2) if i < 50 else (3.04 - 0.0004 * (i - 50), -0.02)
+          out = step(ext, accel, accel, v=v, pitch=-0.12, **off)
+          sent.append((out[2], out[3], out[1]))
+        self.assertFalse(any(brake or precharge for brake, precharge, _ in sent))
+        self.assertAlmostEqual(sent[-1][2], -0.02)   # regen has ended: the planner's request goes out as gas
 
 
 class TestRegenMath(unittest.TestCase):

@@ -118,6 +118,7 @@ class LongitudinalExt:
     self.bp_accel_last = 0.0
     self.bp_speed_allow = False
     self.op_brake_actuate_last = False
+    self.brake_sent_last = False  # the brake flag as returned on the frame before
     self.accel_pred = INACTIVE_GAS  # AccPrpl_A_Pred to send: mirrors gas under regen coasting
     self.regen_brake_on = False
     self.regen_monitor = RegenShortfallMonitor()
@@ -164,11 +165,15 @@ class LongitudinalExt:
     if not regen_active and op_gas < MIN_GAS:
       op_gas = INACTIVE_GAS
     disable_bp_long = published_bool(CC_SP, "disable_BP_long_UI", BPX_LONG_PARAMS)
-    # Downhill compensation off: a downhill does not start the brake, but a brake that is on holds against it.
-    # Released on the request alone, it let go of the hill every few seconds and came back as the car sped up.
+    # Downhill compensation off: a downhill does not start the brake, but a brake that is being sent holds against
+    # it. Released on the request alone, it let go of the hill every few seconds and came back as the car sped up.
+    # Only a brake sent on the frame before holds: while BP longitudinal or regen coasting sends its own flag, this
+    # one must not stay on unseen and start a brake when they hand back.
     accel_release = op_accel + accel_due_to_pitch
     if published_bool(CC_SP, "disable_downhill_comp_UI", BPX_LONG_PARAMS) and accel_due_to_pitch < 0:
       accel_due_to_pitch = 0.
+      if not self.brake_sent_last:
+        accel_release = op_accel
 
     accel_pitch_compensated = op_accel + accel_due_to_pitch
     op_brake_actuate = self.op_brake_actuate_last
@@ -252,4 +257,5 @@ class LongitudinalExt:
       gas = float(np.clip(gas, gas_floor, CarControllerParams.ACCEL_MAX))
 
     self.op_brake_actuate_last = op_brake_actuate
+    self.brake_sent_last = bool(brake_actuate)
     return accel, gas, brake_actuate, precharge_actuate

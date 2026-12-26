@@ -107,8 +107,8 @@ class TestLongitudinalExt(unittest.TestCase):
     self.assertFalse(brake)
 
   def test_downhill_compensation_off_holds_a_brake_that_is_on(self):
-    off = {"disable_downhill_comp_UI": b"1"}
-    run = lambda accel, pitch, gas=CarControllerParams.INACTIVE_GAS: self.run_at(40, accel, gas, pitch=pitch, **off)
+    def run(accel, pitch, gas=CarControllerParams.INACTIVE_GAS):
+      return self.run_at(40, accel, gas, pitch=pitch, disable_downhill_comp_UI=b"1")
     self.assertFalse(run(-0.1, -0.5)[2])         # the slope alone still does not start the brake
     self.assertTrue(run(-0.2, -0.5)[2])          # a request for braking does
     self.assertTrue(run(-0.05, -0.5)[2])         # the request eases: on the downhill the brake holds
@@ -125,11 +125,9 @@ class TestLongitudinalExt(unittest.TestCase):
     off = {"disable_downhill_comp_UI": b"1"}
     for pitch, on, held, released in ((0.0, -0.2, -0.1, -0.05), (0.1, -0.3, -0.2, -0.15)):
       with self.subTest(pitch=pitch):
-        ext = LongitudinalExt()
-        run = lambda accel, ext=ext, pitch=pitch: ext.update(ACTIVE, cc_sp(**off), cs(40), accel, CarControllerParams.INACTIVE_GAS, pitch)[2]
-        self.assertTrue(run(on))
-        self.assertTrue(run(held))
-        self.assertFalse(run(released))
+        self.ext = LongitudinalExt()
+        for accel, flag in ((on, True), (held, True), (released, False)):
+          self.assertEqual(self.run_at(40, accel, CarControllerParams.INACTIVE_GAS, pitch=pitch, **off)[2], flag)
 
   def test_brake_flag_with_compensation_on_and_uphill_is_unchanged(self):
     # the flag against the rule written out: on below -0.14, off above -0.06, on request plus slope
@@ -147,6 +145,41 @@ class TestLongitudinalExt(unittest.TestCase):
         flag = False if value > -0.06 else True if value < -0.14 else flag
         got = ext.update(ACTIVE, cc_sp(disable_downhill_comp_UI=setting), cs(40), accel, CarControllerParams.INACTIVE_GAS, pitch)[2]
         self.assertEqual(got, flag, (setting, accel, pitch))
+
+  def test_a_hold_from_a_downhill_goes_on_as_the_road_levels(self):
+    # hysteresis: between the on and release values the flag keeps the state the downhill left it in
+    off = {"disable_downhill_comp_UI": b"1"}
+    self.run_at(40, -0.2, CarControllerParams.INACTIVE_GAS, pitch=-0.5, frames=3, **off)
+    self.assertTrue(self.run_at(40, -0.05, CarControllerParams.INACTIVE_GAS, pitch=-0.5, **off)[2])
+    self.assertTrue(self.run_at(40, -0.10, CarControllerParams.INACTIVE_GAS, pitch=0.0, frames=100, **off)[2])
+    self.assertFalse(self.run_at(40, -0.05, CarControllerParams.INACTIVE_GAS, pitch=0.0, **off)[2])
+
+  def test_bp_long_handing_back_does_not_start_a_brake_on_a_downhill(self):
+    # BP longitudinal sends its own flag above 50 mph behind a lead over 40 mph. While it does, the flag it replaces
+    # must not hold against the slope unseen and come on as BP longitudinal lets go (the lead drops under 40 mph).
+    sent = []
+    for i in range(220):
+      v_lead = 18.15 - 0.002 * i
+      lead = {"dRel": 125 - 0.1 * i, "vRel": v_lead - 23., "vLead": v_lead}
+      accel = min(0.03, -0.2 + 0.01 * max(i - 42, 0))
+      out = self.ext.update(ACTIVE, cc_sp(lead, disable_downhill_comp_UI=b"1"), cs(23 / MPH), accel, accel, -0.12)
+      sent.append((out[2], out[3], out[1]))
+    self.assertGreater(18.15 - 0.002 * 219, 0.)
+    self.assertLess((18.15 - 0.002 * 136) / MPH, 40.)   # handed back within the run
+    self.assertFalse(any(brake or precharge for brake, precharge, _ in sent))
+    self.assertEqual(sent[-1][2], 0.03)
+
+  def test_bp_long_handing_back_keeps_a_brake_that_was_being_sent(self):
+    off = {"disable_downhill_comp_UI": b"1"}
+    lead = {"dRel": 60., "vRel": -3., "vLead": 24.}
+    for _ in range(200):  # BP longitudinal ramps the brake in and sends it
+      out = self.ext.update(ACTIVE, cc_sp(lead, **off), cs(27 / MPH), -1.0, CarControllerParams.INACTIVE_GAS, -0.5)
+    self.assertTrue(out[2])
+    slow = {"dRel": 60., "vRel": -10., "vLead": 17.}  # the lead under 40 mph: back to the planner's flag
+    out = self.ext.update(ACTIVE, cc_sp(slow, **off), cs(27 / MPH), -1.0, CarControllerParams.INACTIVE_GAS, -0.5)
+    self.assertTrue(out[2])
+    out = self.ext.update(ACTIVE, cc_sp(slow, **off), cs(27 / MPH), -0.05, CarControllerParams.INACTIVE_GAS, -0.5)
+    self.assertTrue(out[2])  # and it holds against the downhill from there
 
   def test_brake_flag_ends_with_long_control(self):
     off = {"disable_downhill_comp_UI": b"1"}
