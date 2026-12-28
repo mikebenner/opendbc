@@ -141,7 +141,7 @@ class CarStateExt:
     self.speed_limit = 0.  # the last limit the camera stood behind, m/s
     self.speed_limit_marked = False  # the camera has marked a value changed or reliable, so it says which it stands behind
     # the value in an unbroken run of frames that mark it changed: [m/s, the run's first frame, its last frame] (ns)
-    self.speed_limit_pending: list | None = None
+    self.speed_limit_pending: tuple[tuple, int, int] | None = None
     # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
     # a host without it fails to publish carStateBP on a key it doesn't know (this repo's pin can move ahead of the host).
     self.publish_illumination = False
@@ -263,25 +263,26 @@ class CarStateExt:
       times = list(cp_cam.message_states[cp_cam.dbc.name_to_msg["Traffic_RecognitnData"].address].timestamps)[-len(frames):]
       times = [None] * (len(frames) - len(times)) + times
       for (v_limit, v_limit_unit, status), now in zip(frames, times, strict=True):
-        self.settle_sign_frame(self.sign_speed_limit(v_limit, v_limit_unit), v_limit in TSR_NO_LIMIT, status, now)
+        self.settle_sign_frame(self.sign_speed_limit(v_limit, v_limit_unit), v_limit in TSR_NO_LIMIT, status, now,
+                               (v_limit, v_limit_unit))
     return self.speed_limit
 
-  def settle_sign_frame(self, limit: float, no_limit: bool, status: float, now: int | None) -> None:
+  def settle_sign_frame(self, limit: float, no_limit: bool, status: float, now: int | None, sent: tuple) -> None:
     """One sign frame: its limit in m/s (0 if it has none or cannot be read), whether the camera says there is no
-    limit, the camera's status for the value, and when the frame came (ns; None if that is not known)."""
+    limit, the camera's status for the value, when the frame came (ns; None if that is not known), and the value and
+    unit as sent. A run of changed frames is one value as sent: two values that both cannot be read are not one run."""
     pending, self.speed_limit_pending = self.speed_limit_pending, None
     if status in (TSR_LIMIT_CHANGED, TSR_LIMIT_RELIABLE):
       self.speed_limit_marked = True
     if no_limit or status == TSR_LIMIT_RELIABLE or not self.speed_limit_marked:
       self.speed_limit = limit
     elif status == TSR_LIMIT_CHANGED and limit != self.speed_limit and now is not None:
-      if pending is None or pending[0] != limit or now - pending[2] > TSR_FRAME_GAP_NS:
-        pending = [limit, now, now]
-      pending[2] = now
-      if now - pending[1] > TSR_LIMIT_CHANGED_MAX_NS:
+      # pending: the value as sent, when its run of changed frames began, and when its last frame came
+      first = now if pending is None or pending[0] != sent or now - pending[2] > TSR_FRAME_GAP_NS else pending[1]
+      if now - first > TSR_LIMIT_CHANGED_MAX_NS:
         self.speed_limit = limit
       else:
-        self.speed_limit_pending = pending
+        self.speed_limit_pending = (sent, first, now)
     # else the value does not become the limit and the limit from before it stays: the camera marks it outdated, or
     # gives it no status after it has marked others, or marks it changed in a frame whose time is not known (a run of
     # changed frames is then counted from the next frame that has one)
