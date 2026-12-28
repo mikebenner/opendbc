@@ -171,6 +171,51 @@ class TestUnfold(unittest.TestCase):
       folded += int(np.sum(np.abs(rate - rr) > 1.0))
     self.assertGreater(folded, 0)  # the stretch holds unfolded detections (k != 0)
 
+  def test_partners_equals_testing_every_pair(self):
+    """_partners runs its rate test only on the pairs that pass the range test; the result is that of testing every
+    azimuth pair (the slow way, written out here), on scans of every size down to none."""
+    def every_pair(cand, adm, az, rng, scan, dt, v_ego):
+      ok = np.zeros(cand.shape, dtype=bool)
+      prr, paz, prng, pspan = scan
+      for i in range(len(az)):
+        for j in range(len(paz)):
+          if not abs(paz[j] - az[i]) < rc.DAZ:
+            continue
+          pc = prr[j] - rc.KS * pspan
+          pc = pc[(pc + v_ego * np.cos(paz[j]) >= -rc.UONC) & (pc <= rc.RMAX)]
+          for k in range(len(rc.KS)):
+            near = len(pc) > 0 and np.abs(cand[i, k] - pc).min() < rc.DV
+            moved = abs((rng[i] - prng[j]) - cand[i, k] * dt) < rc.DR
+            ok[i, k] |= bool(near and moved and adm[i, k])
+      return ok
+
+    rng_ = np.random.default_rng(7)
+    backed = 0
+    for n, m, spread in ((0, 5, 1.0), (5, 0, 1.0), (1, 1, 0.01), (30, 30, 1.0), (60, 45, 0.3), (40, 40, 0.02), (25, 25, 5.0)):
+      for _ in range(6):
+        v_ego = float(rng_.uniform(0, 35))
+        span, pspan = float(rng_.uniform(30, 40)), float(rng_.uniform(30, 40))
+        dt = rc.DT_SCAN * int(rng_.integers(1, 4))
+        az, paz = rng_.uniform(-0.6, 0.6, n) * spread, rng_.uniform(-0.6, 0.6, m) * spread
+        r, pr = rng_.uniform(5, 150, n), rng_.uniform(5, 150, m)
+        if n and m:  # some of this scan's detections are an earlier one moved on, so partners exist
+          take = rng_.integers(0, m, n)
+          same = rng_.random(n) < 0.6
+          true_rate = rng_.uniform(-40, 20, n)
+          az = np.where(same, paz[take] + rng_.uniform(-0.02, 0.02, n), az)
+          r = np.where(same, pr[take] + true_rate * dt + rng_.uniform(-0.5, 0.5, n), r)
+          rr = np.where(same, ((true_rate + 23) % span) - 23, rng_.uniform(-23, 12, n))
+          prr = rng_.uniform(-23, 12, m)
+          prr[take[same]] = ((true_rate[same] + 23) % pspan) - 23
+        else:
+          rr, prr = rng_.uniform(-23, 12, n), rng_.uniform(-23, 12, m)
+        cand = rr[:, None] - rc.KS[None, :] * span
+        adm = (cand + v_ego * np.cos(az)[:, None] >= -rc.UONC) & (cand <= rc.RMAX)
+        got = rc._partners(cand, adm, az, r, (prr, paz, pr, pspan), dt, v_ego)
+        np.testing.assert_array_equal(got, every_pair(cand, adm, az, r, (prr, paz, pr, pspan), dt, v_ego))
+        backed += int(got.sum())
+    self.assertGreater(backed, 100)  # the scans held backed candidates, so the comparison isn't of empty results
+
   def test_standing_and_folded(self):
     """A car standing ahead at 30 m/s on look 0 (span 35.57) is sent at +5.57 m/s and resolves as standing."""
     rate, how = rc.unfold3(np.array([5.57]), np.array([0.0]), np.array([60.0]), 35.5742, 30.0, None)

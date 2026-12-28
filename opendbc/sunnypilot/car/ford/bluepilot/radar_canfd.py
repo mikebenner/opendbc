@@ -260,11 +260,17 @@ def _partners(cand: np.ndarray, adm: np.ndarray, az: np.ndarray, rng: np.ndarray
   if not len(ii):
     return ok
   c = cand[ii]  # m/s, this detection's candidates for each pair
+  moved = (np.abs((rng[ii] - prng[jj])[:, None] - c * dt) < DR) & adm[ii]  # its range moved as an admissible c_k says
+  # few pairs pass the range test, and only those can back a candidate: the rate test (the costly one, every candidate
+  # against every candidate) runs on them alone. The result is the same as testing every pair
+  some = np.flatnonzero(moved.any(axis=1))
+  if not len(some):
+    return ok
+  ii, jj, c, moved = ii[some], jj[some], c[some], moved[some]
   near = np.abs(c[:, :, None] - pc[jj][:, None, :]).min(axis=2) < DV  # a rate of the earlier one agrees with c_k
-  moved = np.abs((rng[ii] - prng[jj])[:, None] - c * dt) < DR  # its range moved as c_k says
   # any pair backing candidate k backs it (ii comes sorted, so each detection's pairs are one run)
-  rows, first = np.unique(ii, return_index=True)
-  ok[rows] = np.logical_or.reduceat(near & moved & adm[ii], first, axis=0)
+  first = np.flatnonzero(np.r_[True, ii[1:] != ii[:-1]])  # where each detection's run starts
+  ok[ii[first]] = np.logical_or.reduceat(near & moved, first, axis=0)
   return ok
 
 
